@@ -104,7 +104,7 @@ const de = {
 type Key = keyof typeof de;
 
 const en: Record<Key, string> = {
-  'page.title': 'Berliner Weihnachtsmarkt-Sause',
+  'page.title': "Berlin's Christmas Market Frenzy",
   'boot.manifest': 'reading manifest…',
   'boot.textures': 'ground textures',
   'boot.sky': 'sky lighting',
