@@ -143,9 +143,10 @@ export function terrainMaterial(t: GroundTextures): THREE.MeshStandardMaterial {
   return m;
 }
 
-/** Bridge tops share the street textures; structure has its own material. */
-export function bridgeMaterial(t?: GroundTextures): THREE.MeshStandardMaterial {
-  const m = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.9, metalness: 0 });
+/** Bridge tops share the street textures; structure has its own material.
+ *  `flat`: faces shaded flat, for geometry without normals (the decks). */
+export function bridgeMaterial(t?: GroundTextures, flat = false): THREE.MeshStandardMaterial {
+  const m = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.9, metalness: 0, flatShading: flat });
   m.defines = t ? { BRIDGE_GRAIN: '' } : {};
   const uniforms = {
     uBridgeAsphalt: { value: t?.color.asphalt ?? NOTHING_OVERHEAD },

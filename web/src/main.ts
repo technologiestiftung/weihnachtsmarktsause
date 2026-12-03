@@ -95,15 +95,17 @@ drawCorner();
 
 /* --- renderer ------------------------------------------------------------ */
 
-// A phone (quality.ts) draws at 1.5x without multisampling: a 3x screen at
-// 2x with 4x MSAA is ~60 MB of framebuffer before anything is drawn, and
-// the extra sharpness barely shows on a screen that small.
+// At most 1.5x the screen's pixels: a full-window, multisampled drawing
+// buffer grows with every pixel - at 2x on a HiDPI laptop it was ~380 MB,
+// more than the city itself - and at night 2x shows barely more. A phone
+// (quality.ts) also goes without multisampling: a 3x screen at 2x with 4x
+// MSAA is ~60 MB of framebuffer before anything is drawn.
 installAtmosphere();
 const renderer = new THREE.WebGLRenderer({
   antialias: !LOW,
   powerPreference: 'high-performance',
 });
-renderer.setPixelRatio(Math.min(devicePixelRatio, LOW ? 1.5 : 2));
+renderer.setPixelRatio(Math.min(devicePixelRatio, 1.5));
 renderer.setSize(innerWidth, innerHeight);
 // Everything in the city is a standard PBR material now, so three does the
 // tone mapping and colour conversion - the sky and the haze included.
@@ -516,8 +518,16 @@ function frame(now: number): void {
     touchShown = !held;
     touch.visible = touchShown;
   }
-  // the menu is opaque: keep the tiles coming in behind it, but draw nothing
-  if (menu.open) return;
+  // the menu is opaque: keep the tiles coming in behind it, but draw nothing -
+  // and hold no full-window drawing buffer for it, 70-380 MB by screen;
+  // fitToWindow() sizes it back up for the first frame after
+  if (menu.open) {
+    if (viewW) {
+      renderer.setSize(1, 1, false);
+      viewW = viewH = 0;
+    }
+    return;
+  }
   if (game && !held) {
     game.update(dt);
     if (game.state === 'over') endGame(false);

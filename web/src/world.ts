@@ -5,7 +5,7 @@ import { setUploader } from './frames';
 import { t } from './i18n';
 import { closeOnUpload } from './memory';
 import { LOW } from './quality';
-import { CACHE, Tile, type GroundKind, type SharedGround } from './tile';
+import { BUILD_MARGIN, CACHE, Tile, type GroundKind, type SharedGround } from './tile';
 
 /** All of Berlin, served from object storage at VITE_TILE_BASE (see .env.example). */
 const BERLIN = ((import.meta.env.VITE_TILE_BASE as string | undefined) ?? '')
@@ -118,8 +118,8 @@ export class World {
   private async loadShared(): Promise<SharedGround> {
     const loader = new THREE.TextureLoader();
     const load = (file: string, srgb: boolean) => loader.loadAsync(this.base + file).then(async (t) => {
-      // a phone (quality.ts) takes them at 512 px, flipped as three would have
-      if (LOW && t.image.width > 512) {
+      // 512 px, flipped as three would have: at night the full size shows no more
+      if (t.image.width > 512) {
         t.image = await createImageBitmap(t.image as HTMLImageElement,
           { resizeWidth: 512, resizeHeight: Math.round(512 * t.image.height / t.image.width),
             resizeQuality: 'medium', imageOrientation: 'flipY' });
@@ -156,7 +156,7 @@ export class World {
     this.busy = true;
     this.raising = tile;
     try {
-      await this.raise(tile, 'full');
+      await this.raise(tile, 'full', x, z);
     } finally {
       this.busy = false;
       this.raising = null;
@@ -189,6 +189,8 @@ export class World {
         this.dispose(tile);
         continue;
       }
+      // meshes only within sight: the rest of the tile is data
+      tile.stream(x, z, this.viewLimit);
       const level = d <= FULL_IN ? 'full' : d <= COARSE_IN ? 'coarse' : null;
       const behind = level === 'full' ? tile.level !== 'full'
         : level === 'coarse' ? tile.level === 'none' : false;
@@ -202,7 +204,7 @@ export class World {
       this.busy = true;
       const { tile, level } = want;
       this.raising = tile;
-      void this.raise(tile, level).catch((err) => {
+      void this.raise(tile, level, x, z).catch((err) => {
         console.warn(`tile ${tile.key} failed to load, leaving it out`, err);
         this.dispose(tile);
         this.tiles.delete(tile.key);
@@ -229,14 +231,15 @@ export class World {
     return { done, total };
   }
 
-  private async raise(tile: Tile, level: 'coarse' | 'full'): Promise<void> {
+  /** Bring a tile up to `level`; full detail is built around (x, z) first. */
+  private async raise(tile: Tile, level: 'coarse' | 'full', x: number, z: number): Promise<void> {
     if (tile.level === 'none') {
       await tile.loadCoarse(this.shared, this.aniso);
       if (tile.level === 'none') return;          // dropped while loading
       this.group.add(tile.group);
     }
     if (level === 'full' && tile.level === 'coarse') {
-      await tile.loadFull(this.aniso);
+      await tile.loadFull(this.aniso, x, z, this.viewLimit + BUILD_MARGIN);
     }
   }
 

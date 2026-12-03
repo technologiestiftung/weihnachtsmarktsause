@@ -224,7 +224,9 @@ export class LoadingArt {
     this.renderer ??= new THREE.WebGLRenderer({ canvas: this.canvas, alpha: true, antialias: true });
     this.renderer.setClearColor(0x000000, 0);
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.setPixelRatio(Math.min(devicePixelRatio, 1.5));
+    // 1x: a backdrop of soft snow and a tree, behind the menu; at 1.5x its
+    // drawing buffer was 230 MB on a HiDPI screen
+    this.renderer.setPixelRatio(1);
     this.art = (ARTS[id] ?? snow)();
     anchor?.classList.toggle('none', id === 'markets');
     this.t0 = this.last = performance.now();
@@ -257,6 +259,9 @@ export class LoadingArt {
     });
     this.art = null;
     this.renderer?.renderLists.dispose();
+    // A full-window, multisampled drawing buffer is 100 MB and more: not to
+    // be held through a game. draw() sizes it back up when the art returns.
+    this.renderer?.setSize(1, 1, false);
   }
 
   private draw(): void {

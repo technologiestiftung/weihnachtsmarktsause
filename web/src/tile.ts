@@ -6,7 +6,7 @@ import { Decks } from './bridges';
 import { Shorelines, type ShoreData } from './shorelines';
 import { WaterField, waterMaterial, waterMesh } from './water';
 import { breathe, upload } from './frames';
-import { freeOnUpload, shareMaterialTextures, sharedTextures, shrinkTextures } from './memory';
+import { freeOnUpload, shareMaterialTextures, sharedTextures, slimTextures } from './memory';
 import type { CoverJob, Raster } from './mapworker';
 
 /** Part of every URL into the bucket. Raise it when files there change in place
@@ -14,7 +14,6 @@ import type { CoverJob, Raster } from './mapworker';
  *  the server answers "not modified" without the new headers. 2: 26 Nov 2026,
  *  gzip files given their Content-Encoding. */
 export const CACHE = 2;
-import { LOW } from './quality';
 import { TerrainField, parseTrees, type Tree } from './tiles';
 import { bridgeMaterial, crownMaterial, litWindows, terrainMaterial, trunkMaterial,
          type GroundKind, type GroundTextures } from './materials';
@@ -22,18 +21,92 @@ import { bridgeMaterial, crownMaterial, litWindows, terrainMaterial, trunkMateri
 /** Reads plain and meshopt-compressed glTF (EXT_meshopt_compression). */
 const gltfLoader = new GLTFLoader().setMeshoptDecoder(MeshoptDecoder);
 
+interface GltfJson {
+  images?: { uri?: string; bufferView?: number; extras?: { small?: string } }[];
+  materials?: {
+    pbrMetallicRoughness?: { metallicRoughnessTexture?: unknown; roughnessFactor?: number; metallicFactor?: number };
+    normalTexture?: unknown;
+    occlusionTexture?: unknown;
+    extras?: { mrMean?: [number, number] };
+  }[];
+}
+
+/**
+ * Facades as the game draws them, before GLTFLoader sees the file.
+ *
+ * Newer builds keep the facade images out of buildings.glb, in shared files
+ * (textures/, immutable), with a 512 px copy of every colour map
+ * (images[].extras.small) and each metal/roughness map's mean
+ * (materials[].extras.mrMean = [roughness, metalness]). The JSON chunk is
+ * rewritten to what slimTextures() (memory.ts) would leave: no normal,
+ * occlusion or metal/roughness maps - their means as factors instead - and
+ * the colour maps at 512 px. GLTFLoader fetches only images a material
+ * still uses, so the full-size files are never downloaded.
+ *
+ * A file that still embeds its images is returned as it is; slimTextures()
+ * does the same work on it after loading.
+ */
+export function slimGlb(buf: ArrayBuffer): ArrayBuffer {
+  const view = new DataView(buf);
+  if (buf.byteLength < 20 || view.getUint32(0, true) !== 0x46546c67    // 'glTF'
+      || view.getUint32(16, true) !== 0x4e4f534a) return buf;             // 'JSON'
+  const jsonLength = view.getUint32(12, true);
+  const json = JSON.parse(new TextDecoder().decode(new Uint8Array(buf, 20, jsonLength))) as GltfJson;
+  const images = json.images ?? [];
+  if (!images.length || images.some((im) => im.bufferView !== undefined)) return buf;
+  for (const m of json.materials ?? []) {
+    const pbr = m.pbrMetallicRoughness ??= {};
+    if (pbr.metallicRoughnessTexture) {
+      // glTF's factors are 1 under a map: without the mean, mirror-black
+      // metal - so as in slimTextures, matte stone when there is none
+      const [rough, metal] = m.extras?.mrMean ?? [0.9, 0];
+      pbr.roughnessFactor = (pbr.roughnessFactor ?? 1) * rough;
+      pbr.metallicFactor = (pbr.metallicFactor ?? 1) * metal;
+      delete pbr.metallicRoughnessTexture;
+    }
+    delete m.normalTexture;
+    delete m.occlusionTexture;
+  }
+  for (const im of images) if (im.extras?.small) im.uri = im.extras.small;
+  // the JSON chunk again, space-padded to 4 bytes; the BIN chunk as it was
+  const text = new TextEncoder().encode(JSON.stringify(json));
+  const padded = (text.length + 3) & ~3;
+  const rest = new Uint8Array(buf, 20 + jsonLength);
+  const out = new Uint8Array(20 + padded + rest.length);
+  const ov = new DataView(out.buffer);
+  ov.setUint32(0, 0x46546c67, true);
+  ov.setUint32(4, view.getUint32(4, true), true);
+  ov.setUint32(8, out.length, true);
+  ov.setUint32(12, padded, true);
+  ov.setUint32(16, 0x4e4f534a, true);
+  out.set(text, 20);
+  out.fill(0x20, 20 + text.length, 20 + padded);
+  out.set(rest, 20 + padded);
+  return out.buffer;
+}
+
 const TERRAIN_CHUNK = 100;          // metres per terrain mesh
 /** Metres between vertices close by: from the sleigh, 2 m looks like 1 m
  *  at a quarter of the vertices. */
 const FINE_STEP = 2;
 const COARSE_STEP = 4;              // metres between vertices of a distant tile
+/** Meshes exist only near where they can be seen: the fog hides everything
+ *  past World.viewLimit, so they are built within this many metres beyond
+ *  it and dropped again past DROP_MARGIN. Data stays: collision and the
+ *  rebuild need it, and it is a fraction of the meshes. */
+export const BUILD_MARGIN = 150;
+const DROP_MARGIN = 300;
+/** Fine terrain chunks built per frame on the way, beyond any already in
+ *  view - those are built at once. */
+const CHUNKS_PER_FRAME = 3;
 /** The 0.5 m cover mask is loaded at a fraction of its size: decoded, a
  *  2,400 px mask is 30 MB. Distant tiles draw a 4 m mesh, so a 4 m mask is
- *  plenty; close by it is loaded at 1 m. See docs/performance.md. */
+ *  plenty; close by it is loaded at 2 m - at night 1 m shows no more, at
+ *  four times the memory. See docs/performance.md. */
 const COARSE_COVER = 0.125;
-// a phone (quality.ts) gets it at half size: a quarter of the memory
-const FULL_COVER = LOW ? 0.25 : 0.5;
-/** Facade textures on a phone, pixels on the longer side (memory.ts). */
+const FULL_COVER = 0.25;
+/** Facade colour maps, pixels on the longer side (memory.ts): at night
+ *  1,024 px shows no more than this. */
 const FACADE_MAX = 512;
 
 /** A tile's own manifest: tile.json. */
@@ -61,8 +134,9 @@ type Uniforms = { uniforms: Record<string, THREE.IUniform> };
 /**
  * One piece of the world, loaded at one of two levels:
  *
- *  - coarse: terrain every 4 m. Cheap enough to keep a few kilometres of
- *    them around for the view from the air.
+ *  - coarse: terrain every 4 m, and the data under it - heights, decks,
+ *    shores, water - for standing on and as the start of full detail. Out in
+ *    the fog it is data only; its meshes are built when it comes near.
  *  - full: 2 m terrain, buildings and trees. The build also has street
  *    furniture, a navigation grid and a minimap per tile; from the sleigh at
  *    night none of them shows, so they are not loaded.
@@ -105,6 +179,11 @@ export class Tile {
   private sharedKeys: string[] = [];
   private coarse: THREE.Mesh | null = null;
   private fine = new THREE.Group();
+  /** Fine terrain chunks built now, by chunkKey(); one material and one
+   *  index for all of them. */
+  private chunks = new Map<number, THREE.Mesh>();
+  private fineMat: THREE.MeshStandardMaterial | null = null;
+  private fineIndex: THREE.BufferAttribute | null = null;
   private open = new THREE.Group();
   private textures = new Set<THREE.Texture>();
   private disposed = false;
@@ -248,9 +327,8 @@ export class Tile {
     this.small = this.ground;
     await upload(cover);
     if (this.disposed) return;
-    this.buildCoarse();
-    this.setDecks();
-    this.setShores();
+    // terrain, deck and shore meshes follow in stream(), if this tile is
+    // near enough to be seen
     if (water) {
       this.water = new WaterField(water);
       const mat = waterMaterial();
@@ -268,7 +346,7 @@ export class Tile {
     if (!this.decks) return;
     if (this.deckMesh) {
       (this.deckMesh.material as THREE.Material).dispose();
-      this.deckMesh.material = bridgeMaterial(this.ground ?? undefined);
+      this.deckMesh.material = bridgeMaterial(this.ground ?? undefined, true);
       return;
     }
     this.deckMesh = this.decks.mesh(this.bounds[0], this.bounds[1], this.ground ?? undefined);
@@ -300,13 +378,13 @@ export class Tile {
    * time across frames (see frames.ts), out of sight until complete; given
    * up, and tidied away, if the tile is dropped meanwhile.
    */
-  async loadFull(aniso: number): Promise<void> {
+  async loadFull(aniso: number, x: number, z: number, reach: number): Promise<void> {
     const m = this.manifest!;
     const live = () => !this.disposed && this.level === 'coarse';
     this.fine.visible = this.open.visible = false;
     const [tbuf, gltf, png] = await Promise.all([
       this.bytes(m.trees.file),
-      m.buildings ? this.bytes(m.buildings.file).then((b) => gltfLoader.parseAsync(b, this.base))
+      m.buildings ? this.bytes(m.buildings.file).then((b) => gltfLoader.parseAsync(slimGlb(b), this.base))
                   : Promise.resolve(null),
       this.bytes(m.cover.file),
     ]);
@@ -319,7 +397,7 @@ export class Tile {
     this.ground = { ...this.small!, cover };
 
     this.trees = parseTrees(tbuf);
-    await this.buildFine();
+    await this.buildFine(x, z, reach, live);
     if (!live()) return this.unloadFull();
     if (gltf) {
       if (m.buildings?.packed) await this.addPackedBuildings(gltf, aniso);
@@ -329,10 +407,10 @@ export class Tile {
     this.buildTrees();
     await breathe();
     if (!live()) return this.unloadFull();
-    this.setDecks();
-    this.setShores();
+    if (this.deckMesh) this.setDecks();
+    if (this.shoreMesh) this.setShores();
     this.buildings = m.buildings?.count ?? 0;
-    if (this.coarse) this.coarse.visible = false;
+    this.dropCoarse();
     this.fine.visible = this.open.visible = true;
     this.level = 'full';
   }
@@ -341,7 +419,10 @@ export class Tile {
   dropFull(): void {
     if (this.level !== 'full') return;
     this.unloadFull();
-    if (!this.disposed) { this.setDecks(); this.setShores(); }
+    if (!this.disposed) {
+      if (this.deckMesh) this.setDecks();
+      if (this.shoreMesh) this.setShores();
+    }
   }
 
   /** Whatever full detail has built so far, gone again; the coarse level's
@@ -351,6 +432,9 @@ export class Tile {
       disposeTree(g, this.textures);
       g.clear();
     }
+    this.chunks.clear();
+    this.fineMat = null;
+    this.fineIndex = null;
     this.windowMats.length = 0;
     for (const key of this.sharedKeys) sharedTextures.release(key);
     this.sharedKeys = [];
@@ -395,24 +479,123 @@ export class Tile {
     this.group.add(mesh);
   }
 
-  /** FINE_STEP meshes, one per TERRAIN_CHUNK square. All chunks share one
-   *  index: they are the same grid. */
-  private async buildFine(): Promise<void> {
+  /**
+   * Called every frame with where the player is and where the fog closes:
+   * meshes only where they can be seen. A full tile holds fine terrain just
+   * within reach - a 1 km tile is far more than the circle of view - and no
+   * coarse mesh under it; a tile out in the fog holds no meshes at all.
+   */
+  stream(x: number, z: number, view: number): void {
+    if (this.level === 'none' || !this.terrain) return;
+    const d = this.distance(x, z), build = view + BUILD_MARGIN, drop = view + DROP_MARGIN;
+    if (d <= build) {
+      if (!this.deckMesh) this.setDecks();
+      if (!this.shoreMesh) this.setShores();
+    } else if (d > drop) {
+      this.dropDecks();
+      this.dropShores();
+    }
+    if (this.level === 'full') {
+      this.streamFine(x, z, view, build, drop);
+    } else if (d <= build) {
+      if (!this.coarse && this.ground) this.buildCoarse();
+    } else if (d > drop) {
+      this.dropCoarse();
+    }
+  }
+
+  private static chunkKey(cx: number, cz: number): number { return cz * 65536 + cx; }
+
+  /** Distance from (x, z) to the fine chunk from cell (cx, cz). */
+  private chunkDistance(cx: number, cz: number, x: number, z: number): number {
     const t = this.terrain!;
+    const x0 = t.minX + cx * t.cell, x1 = t.minX + Math.min(cx + TERRAIN_CHUNK + 1, t.nx) * t.cell;
+    const z0 = t.minZ + cz * t.cell, z1 = t.minZ + Math.min(cz + TERRAIN_CHUNK + 1, t.nz) * t.cell;
+    return Math.hypot(Math.max(x0 - x, 0, x - x1), Math.max(z0 - z, 0, z - z1));
+  }
+
+  private buildChunk(cx: number, cz: number): void {
     const n = TERRAIN_CHUNK / FINE_STEP + 1;
-    const index = gridIndex(n, n);
+    this.fineIndex ??= gridIndex(n, n);
+    this.fineMat ??= this.terrainMat();
+    const geo = this.terrainGeometry(cx, cz, n, n, FINE_STEP, this.fineIndex);
+    // the shared index stays: every chunk's upload needs it
+    freeOnUpload(geo, geo.index === this.fineIndex);
+    const mesh = new THREE.Mesh(geo, this.fineMat);
+    mesh.name = 'terrain';
+    this.fine.add(mesh);
+    this.chunks.set(Tile.chunkKey(cx, cz), mesh);
+  }
+
+  /** The fine chunks within `reach` of (x, z), nearest first, a few
+   *  milliseconds at a time. */
+  private async buildFine(x: number, z: number, reach: number, live: () => boolean): Promise<void> {
+    const t = this.terrain!;
+    const todo: [number, number, number][] = [];
     for (let cz = 0; cz < t.nz - 1; cz += TERRAIN_CHUNK) {
       for (let cx = 0; cx < t.nx - 1; cx += TERRAIN_CHUNK) {
-        const geo = this.terrainGeometry(cx, cz, n, n, FINE_STEP, index);
-        // the shared index stays: every chunk's upload needs it
-        freeOnUpload(geo, geo.index === index);
-        const mesh = new THREE.Mesh(geo, this.terrainMat());
-        mesh.name = 'terrain';
-        this.fine.add(mesh);
-        await breathe();
-        if (this.disposed) return;
+        const d = this.chunkDistance(cx, cz, x, z);
+        if (d <= reach && !this.chunks.has(Tile.chunkKey(cx, cz))) todo.push([d, cx, cz]);
       }
     }
+    todo.sort((a, b) => a[0] - b[0]);
+    for (const [, cx, cz] of todo) {
+      this.buildChunk(cx, cz);
+      await breathe();
+      if (!live()) return;
+    }
+  }
+
+  /** Keep the fine chunks in step with the player: drop those far behind,
+   *  build those coming up - at once if already in view. */
+  private streamFine(x: number, z: number, view: number, build: number, drop: number): void {
+    const t = this.terrain!;
+    let built = 0;
+    for (let cz = 0; cz < t.nz - 1; cz += TERRAIN_CHUNK) {
+      for (let cx = 0; cx < t.nx - 1; cx += TERRAIN_CHUNK) {
+        const key = Tile.chunkKey(cx, cz), mesh = this.chunks.get(key);
+        const d = this.chunkDistance(cx, cz, x, z);
+        if (mesh && d > drop) {
+          mesh.geometry.dispose();
+          this.fine.remove(mesh);
+          this.chunks.delete(key);
+        } else if (!mesh && (d <= view || (d <= build && built < CHUNKS_PER_FRAME))) {
+          this.buildChunk(cx, cz);
+          built++;
+        }
+      }
+    }
+  }
+
+  private dropCoarse(): void {
+    if (!this.coarse) return;
+    const mat = this.coarse.material as THREE.MeshStandardMaterial;
+    this.coarse.geometry.dispose();
+    mat.dispose();
+    this.coarse.removeFromParent();
+    this.forget(mat);
+    this.coarse = null;
+  }
+
+  private dropDecks(): void {
+    if (!this.deckMesh) return;
+    this.deckMesh.geometry.dispose();
+    (this.deckMesh.material as THREE.Material).dispose();
+    this.deckMesh.removeFromParent();
+    this.deckMesh = null;
+  }
+
+  private dropShores(): void {
+    if (!this.shoreMesh) return;
+    disposeTree(this.shoreMesh, this.textures);
+    this.shoreMesh.removeFromParent();
+    this.shoreMesh = null;
+  }
+
+  /** A material's per-frame uniforms, no longer to be updated. */
+  private forget(mat: THREE.Material): void {
+    const i = this.animated.indexOf(mat.userData as Uniforms);
+    if (i >= 0) this.animated.splice(i, 1);
   }
 
   private terrainMat(): THREE.MeshStandardMaterial {
@@ -495,7 +678,7 @@ export class Tile {
     }
     // the same facade textures come with every tile: keep one copy of each
     const facades = new Set([...groups.values()].map((g) => g.mat));
-    if (LOW) await shrinkTextures(facades, FACADE_MAX);
+    await slimTextures(facades, FACADE_MAX);
     this.sharedKeys.push(...shareMaterialTextures(facades));
 
     for (const { mat, geos } of groups.values()) {
@@ -531,7 +714,7 @@ export class Tile {
     gltf.scene.traverse((o) => { if ((o as THREE.Mesh).isMesh) meshes.push(o as THREE.Mesh); });
     const mats = new Set(meshes.map((m) => m.material as THREE.Material));
     // dropped meanwhile or not, carry on: loadFull() tidies up after
-    if (LOW) await shrinkTextures(mats, FACADE_MAX);
+    await slimTextures(mats, FACADE_MAX);
     this.sharedKeys.push(...shareMaterialTextures(mats));
     const done = new Set<THREE.Material>();
     for (const mesh of meshes) {
